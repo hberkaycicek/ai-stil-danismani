@@ -1,476 +1,688 @@
-## 8 - Aday taraması
+## 13 - Veri sızıntısı ve aşırı uyum testleri
 
-Aday = girdi grubu × regresyon ailesi × ceza. Girdi grubunda `MIN_GIRDI` ile `MAX_GIRDI` arası girdi (her model için ayrı; `None` → sınırsız), bunların en az biri öncül, en çok biri başvuru metriğidir. Hepsi aynı walk-forward sınavına girer. **Tabloda OOT yoktur.**
-
-**Sağlam skor:** adayın kendi skoru ile komşu düzenlerdeki (başlangıç ±1 ay, fold ±1 ay; `DUZEN_DENEME` içinde kalanlar) skorlarının ortalamasıdır; payını `KOMSU_PAYI` belirler. Yalnız tek bir düzende şansla iyi görünen aday geriye düşer.
-
-**Pay:** en etkili girdinin tahmindeki payı (standart katsayıların büyüklüğünden), en yüksek olduğu fold'da. %100 ise model fiilen tek girdilidir.
-
-
-# 8 - ADAY TARAMASI (OOT'ye bakılmaz)
-def aday_gruplari():
-    """Bütün adaylar. Birlikte çözülebilenler (aynı ay, girdi sayısı, aile ve ceza) tek Model'de toplanır."""
-    en_cok = min(max(MAX_GIRDI.values()), len(ADAY_ONCUL) + 1)
-    gruplar = [list(g) for n in range(1, int(en_cok) + 1) for g in combinations(ADAY_ONCUL, n)]
-    gruplar += [[*g, m] for g in gruplar if len(g) < en_cok for m in ADAY_METRIK]
-    ayri = {}
-    for g in gruplar:
-        if not any(max(GIRDI_AYI[k] for k in g) <= b and len(g) <= n for b, n in MAX_GIRDI.items()):
-            continue  # hiçbir modelin kullanamayacağı grup
-        for aile in CONFIG["AILELER"]:
-            for ceza in (0.0,) if aile == "Doğrusal" else CONFIG["CEZALAR"]:
-                ayri.setdefault((max(GIRDI_AYI[k] for k in g), len(g), aile, ceza), []).append(g)
-    return [Model(liste, aile, ceza) for (_, _, aile, ceza), liste in ayri.items()]
+* **Geleceği bozma:** her tahminde o gün bilinmeyen her değer rastgele sayıyla değiştirilir. Tahmin değişirse sızıntı vardır. Testin çalıştığını görmek için bilerek sızıntılı bir eğitim de denenir.
+* **OOT'yi bozma:** OOT'nin bütün değerleri bozulup arama baştan yapılır; aday skorları ve kurallar değişmemelidir.
+* **Hedef karıştırma:** hedefler kohortlar arasında karıştırılınca başarı kaybolmalıdır.
+* **Sahte girdi:** girdiler zamanda kaydırılıp aramanın tamamı yeniden yapılır. Sahte veri de aynı skora ulaşıyorsa başarı yalnız çok aday denemekten geliyordur.
 
 
-def yapi_adi(g):
-    """Girdi grubunun okunur adı: '30_2 + MM3'."""
-    return " + ".join(g)
+# 13 - SIZINTI VE AŞIRI UYUM TESTLERİ
+def en_buyuk_fark(p, q):
+    """İki tahmin arasındaki en büyük fark. Biri boşken öteki doluysa sonsuz döner; boş değer sızıntıyı gizleyemez."""
+    p, q = np.asarray(p, float), np.asarray(q, float)
+    dolu = ~np.isnan(p) & ~np.isnan(q)
+    if (np.isnan(p) != np.isnan(q)).any() or not dolu.any():
+        return np.inf
+    return float(np.abs(p - q)[dolu].max())
 
 
-TARAMA_OLCULERI = ("SKOR", "WMAPE", "EN_KOTU", "SINIR_ICI", "YON1", "KOR1", "ASIRI_UYUM", "ARALIK_DISI", "YON", "AKTIF",
-                   "PAY")
+def gelecek_boz(tahmin_gunu, rng):
+    """Tahmin gününde bilinmeyen her değeri (hedef, öncül, metrik) rastgele sayıyla değiştirir."""
+    veri = kohortlar.copy()
+    gec = (veri["HEDEF_ERISIM"] >= tahmin_gunu).to_numpy()
+    veri.loc[gec, HEDEF] = rng.uniform(0.001, 0.2, gec.sum())
+    for k in ONCUL_KODLARI:
+        gec = (veri["AY"] + oncul_ay(k) >= tahmin_gunu).to_numpy()
+        veri.loc[gec, kolon_adi(k)] = rng.uniform(0.001, 0.2, gec.sum())
+    gec = (veri["AY"] >= tahmin_gunu).to_numpy()  # başvuru metrikleri: henüz açılmamış kohortlar
+    for k in METRIK_KOLONLARI:
+        veri.loc[gec, k] *= rng.uniform(0.5, 2, gec.sum())
+    return veri
 
 
-def tara(gruplar, veri=None, satirlar=None, gelistirme=None, blok=False, yalniz_skor=False, fold_ay=None):
-    """Her aday aynı sınava girer. Dönen: (aday tablosu, tahminler).
-    satirlar: sınav kohortları (varsayılan validasyon) | gelistirme: katsayı yönünün ayrıca bakıldığı dönem
-    blok: walk-forward yerine blok çapraz doğrulama | yalniz_skor: kuralların ek ölçüleri hesaplanmaz."""
-    satirlar = VAL if satirlar is None else satirlar
-    gelistirme = GEL if gelistirme is None else gelistirme
-    fold_ay = CONFIG["BLOK_AY"] if blok else fold_ay
-    min_train = CONFIG["BLOK_MIN_TRAIN"] if blok else MIN_TRAIN
-    yarilar = dict(zip(("ILK_YARI", "SON_YARI"), np.array_split(satirlar, 2)))
-    y = Y if veri is None else veri[HEDEF].to_numpy(float)
-    tablolar, tahminler = [], []
-    for m in gruplar:
-        egitim_bul = blok_egitimi(satirlar) if blok else wf_egitimi(m)
-        p = sinav_yap(m, satirlar, fold_ay, veri, egitim_bul, min_train)
-        o = olc(p, satirlar, veri, trend=True)
-        parca = {
-            "YAPI": [yapi_adi(g) for g in m.girdi], "AILE": m.aile, "CEZA": m.ceza, "BILGI_AY": model_ayi(m),
-            "GIRDI_N": len(m.girdi[0]), "METRIK": ["".join(k for k in g if k in TUM_METRIKLER) for g in m.girdi]
-        }
-        if not yalniz_skor:
-            fold_o, naif, naif_sapma = fold_olculeri(m, p, satirlar, egitim_bul, gelistirme, veri, fold_ay)
-            n = olc(naif, satirlar, veri, trend=True)
-            o.update(fold_o)
-            parca["NAIF_OK"] = ((o["WMAPE"] < n["WMAPE"]) & (o["EN_KOTU"] < n["EN_KOTU"]) &
-                                (o["FOLD_SAPMA"] < naif_sapma))
-        parca.update({k: o[k] for k in TARAMA_OLCULERI if k in o})
-        parca.update({ad: wmape(y[yari], p[:, yari]) for ad, yari in yarilar.items()})
-        tablolar.append(pd.DataFrame(parca))
-        tahminler.append(p)
-    t = pd.concat(tablolar, ignore_index=True)
-    # Başvuru metriği, aynı modelin metriksiz hâline göre sınavın İKİ yarısında da hatayı düşürmeli
-    yalin = t[t["METRIK"] == ""].set_index(["YAPI", "AILE", "CEZA"])[list(yarilar)]
-    metriksiz = [" + ".join(k for k in ad.split(" + ") if k not in TUM_METRIKLER) for ad in t["YAPI"]]
-    referans = yalin.reindex(pd.MultiIndex.from_arrays([metriksiz, t["AILE"], t["CEZA"]]))
-    t["METRIK_OK"] = (t["METRIK"] == "") | (t[list(yarilar)].to_numpy() < referans.to_numpy()).all(axis=1)
-    return t, np.concatenate(tahminler)
+def sizinti_testi(model, tekrar=10, **secenek):
+    """Gelecek bozulunca tahmin değişiyor mu? Dönen: en büyük tahmin farkı (0 olmalı)."""
+    rng, fark = rastgele(), 0
+    for k in VO:
+        temiz = ileri(model, [k], **secenek)[k]
+        for _ in range(tekrar):
+            bozuk = gelecek_boz(kohortlar["AY"].iloc[k] + model_ayi(model) + 1, rng)
+            fark = max(fark, en_buyuk_fark(temiz, ileri(model, [k], veri=bozuk, **secenek)[k]))
+    return fark
 
 
-def duzen(baslangic):
-    """Eğitim verilen aydan başlarsa tara() seçenekleri: kohort tablosu, validasyon ve geliştirme. OOT ayları aynı kalır."""
-    veri = kohort_tablosu(baslangic)
-    gelistirme = np.flatnonzero(veri["OLGUN"])[:-CONFIG["OOT_AY"]]
-    return {"veri": veri, "satirlar": val_kohortlari(gelistirme, veri), "gelistirme": gelistirme}
+def sizintili_egitim(kohort_no, b, veri):
+    """Bilerek yanlış: boşluğu yok sayar, sonucu henüz bilinmeyen kohortları da eğitime alır."""
+    return np.arange(kohort_no)
 
 
-def komsu_duzenler(ana):
-    """Verilen düzenin komşuları: başlangıç ±1 ay, fold ±1 ay."""
-    komsular = []
-    for kay in (-1, 1):
-        try:
-            komsu = duzen(int((ana["veri"]["AY"].iloc[0] + kay).strftime("%Y%m")))
-        except ValueError:  # veride o başlangıç yoksa o komşu atlanır
+SIZINTI = {ad: sizinti_testi(m) for ad, m in MODELLER.items()}
+KONTROL = sizinti_testi(MODELLER[ERKEN], 3, egitim_sec=sizintili_egitim)
+for ad, fark in SIZINTI.items():
+    print(f"{ad} model: gelecek bozulunca en büyük tahmin farkı {fark:.0e} →"
+          f" {'sızıntı yok' if fark == 0 else 'SIZINTI VAR'}")
+print(f"Kontrol (bilerek sızıntılı eğitim): fark {KONTROL:.1e} → test {'çalışıyor' if KONTROL > 0 else 'ÇALIŞMIYOR'}")
+
+# OOT'nin bütün değerleri bozulur, arama baştan yapılır
+oot_bozuk, rng = kohortlar.copy(), rastgele()
+for k in [HEDEF, *ONCUL_KOLONLARI, *METRIK_KOLONLARI]:
+    oot_bozuk.loc[OOT, k] *= rng.uniform(0.2, 5, len(OOT))
+yeniden, sinir = tara(GRUPLAR, oot_bozuk)[0], hata_siniri(VAL)
+OOT_FARK = max(en_buyuk_fark(yeniden["SKOR"], HAM["SKOR"]),
+               float((kurallar(yeniden, sinir) != kurallar(HAM, sinir)).to_numpy().sum()))
+print(f"OOT bozulunca {binlik(len(HAM))} adayın skorundaki en büyük fark {OOT_FARK:.0e} →"
+      f" {'seçim OOT bilgisini kullanmıyor' if OOT_FARK == 0 else 'OOT SEÇİME SIZIYOR'}\n")
+
+
+def p_degeri(iyi, n):
+    """Rastgele sınamada p değeri: gerçek kadar iyi çıkan deneme payı (+1 düzeltmesiyle)."""
+    return (iyi + 1) / (n + 1)
+
+
+KARISTIRMA, rng = {}, rastgele()
+for ad, m in MODELLER.items():
+    sonuc = []
+    for _ in range(CONFIG["TEKRAR"]):
+        veri = kohortlar.copy()
+        veri.loc[OLGUN_NO, HEDEF] = rng.permutation(Y[OLGUN_NO])
+        sonuc.append(wmape(veri[HEDEF].to_numpy(float)[VAL], ileri(m, VAL, veri=veri)[VAL]))
+    gercek = olc(WF[ad], VAL)["WMAPE"]
+    iyi = sum(s <= gercek for s in sonuc)
+    KARISTIRMA[ad] = p_degeri(iyi, len(sonuc))
+    print(f"{ad} model: hedef karıştırılınca hata ortalama %{tr(np.mean(sonuc))} (gerçekte %{tr(gercek)});"
+          f" gerçekten iyi çıkan {iyi}/{len(sonuc)}")
+
+
+def aktif_sayisi(m, veri=None):
+    """Her adayın, validasyon fold'larında ve bütün geliştirme döneminde katsayısı sıfır olmayan en az girdi sayısı."""
+    veri = kohortlar if veri is None else veri
+    if L1_PAYI[m.aile] == 0:  # yalnız Lasso ve ElasticNet katsayı sıfırlar
+        return np.full(len(m.girdi), len(m.girdi[0]))
+    X, y = girdi_hazirla(m, veri), veri[HEDEF].to_numpy(float)
+    egitimler = [*(bilinen(f[0], model_ayi(m), veri) for f in foldlar(VAL)), GEL]
+    return np.min([(np.abs(ogren(m, X, y, e)[2]) > 1e-9).sum(axis=1) for e in egitimler], axis=0)
+
+
+def en_iyi_skor(veri=None):
+    """Aramanın tamamını yapar; her model için ulaşılan en iyi skor."""
+    t = tara(GRUPLAR, veri, yalniz_skor=True)[0]
+    t["AKTIF"] = np.concatenate([aktif_sayisi(m, veri) for m in GRUPLAR])
+    return {ad: t.loc[uygun(t, b), "SKOR"].min() for ad, b in MODEL_AY.items()}
+
+
+def sahte_girdi(rng):
+    """Bütün girdiler aynı miktarda zamanda kaydırılır (hedefle bağları kopar), öncüllere %3 rastgele oynama eklenir."""
+    veri = kohortlar.copy()
+    kay = int(rng.integers(5, len(OLGUN_NO) - 5))
+    for k in [*ONCUL_KOLONLARI, *METRIK_KOLONLARI]:
+        gurultu = np.exp(rng.normal(0, 0.03, len(OLGUN_NO))) if k in ONCUL_KOLONLARI else 1
+        veri.loc[OLGUN_NO, k] = np.roll(kohortlar[k].to_numpy(float)[OLGUN_NO], kay) * gurultu
+    return veri
+
+
+SAHTE_P, rng = {}, rastgele()
+gercek = en_iyi_skor()
+sahte = pd.DataFrame([en_iyi_skor(sahte_girdi(rng)) for _ in range(CONFIG["SAHTE_ARAMA"])])
+for ad in MODELLER:
+    ulasan = int((sahte[ad] <= gercek[ad]).sum())
+    SAHTE_P[ad] = p_degeri(ulasan, len(sahte))
+    print(f"{ad} model: gerçek veride en iyi skor {tr(gercek[ad])} | sahte girdilerle en iyi {tr(sahte[ad].min())},"
+          f" ortanca {tr(sahte[ad].median())} | gerçeğe ulaşan {ulasan}/{len(sahte)}")
+
+
+
+### 13.1 Sürecin yeniden oynatılması
+
+Her fold'da **model seçimi de** yalnız o gün bilinenle yapılsaydı ne olurdu? O gün walk-forward sınava yetecek kohort olmadığından, seçim blok çapraz doğrulamayla yapılır.
+
+# 13.1 SÜRECİN YENİDEN OYNATILMASI: seçim ve katsayılar yalnız o gün bilinenle
+def o_gun_sec(e, b, veri):
+    """Bölüm 9'un seçimi, yalnız verilen kohortlarla (komşu düzen ve güncel model kıyası olmadan)."""
+    gruplar = [m for m in GRUPLAR if model_ayi(m) <= b and len(m.girdi[0]) <= MAX_GIRDI[b]]
+    t = tara(gruplar, veri, satirlar=e, gelistirme=e, blok=True)[0]
+    t = t[uygun(t, b)]
+    s = sade_sec(t) if len(t) else None
+    if s is None or s["GECEN"] < 0:  # o gün zorunlu kuralları geçen aday yok
+        return None
+    return Model(YAPI[s["YAPI"]], s["AILE"], float(s["CEZA"]))
+
+
+def zamaninda_secim(b, boz=None, sizdir=False):
+    """Süreci zaman içinde yeniden oynatır. Dönen: (tahminler, seçim kaydı).
+    boz: rastgele sayı üreteci verilirse gelecek her fold'da bozulur | sizdir: seçim bilerek geleceğe bakar."""
+    p, kayit = np.full(len(kohortlar), np.nan), []
+    girdiler = [*[oncul_kolon(k) for k in ONCUL_KODLARI if oncul_ay(k) <= b], *METRIK_KOLONLARI]
+    for fold in FOLDLAR:
+        veri = kohortlar if boz is None else gelecek_boz(kohortlar["AY"].iloc[fold[0]] + b + 1, boz)
+        if boz is not None:  # fold'un sonraki kohortları kendi gününde, kendi girdisiyle tahmin edilir
+            veri.loc[fold[1:], girdiler] = kohortlar.loc[fold[1:], girdiler]
+        e = bilinen(fold[0], b, veri)
+        if len(e) < max(CONFIG["MIN_TREND_KOHORT"], CONFIG["BLOK_AY"] + CONFIG["BLOK_MIN_TRAIN"]):  # seçime yetmez
             continue
-        if len(komsu["satirlar"]) >= CONFIG["MIN_TREND_KOHORT"] - 1:
-            komsular.append(komsu)
-    return komsular + [{**ana, "fold_ay": f} for f in (FOLD_AY - 1, FOLD_AY + 1) if f in CONFIG["DUZEN_DENEME"]["FOLD_AY"]]
+        m = o_gun_sec(np.r_[e, fold] if sizdir else e, b, veri)
+        if m is None:
+            continue
+        p[fold] = ileri(m, fold, veri=veri)[fold]
+        kayit.append({"FOLD": aralik(fold), "BİLİNEN KOHORT": len(e), "O GÜN SEÇİLEN": ad_yaz(m)})
+    return p, pd.DataFrame(kayit)
 
 
-ANA_DUZEN = {"veri": kohortlar, "satirlar": VAL, "gelistirme": GEL}
-KOMSULAR = komsu_duzenler(ANA_DUZEN) if CONFIG["KOMSU_PAYI"] else []
-
-
-def saglam_tara(gruplar, ana, komsular):
-    """tara() ve SAGLAM skor: kendi skoru ile komşu düzenlerdeki ortalama skorun KOMSU_PAYI ile tartılmışı."""
-    t, p = tara(gruplar, **ana)
-    komsu = [tara(gruplar, yalniz_skor=True, **k)[0]["SKOR"] for k in komsular]
-    pay = CONFIG["KOMSU_PAYI"] if komsu else 0
-    t["SAGLAM"] = (1 - pay) * t["SKOR"] + (pay * np.mean(komsu, axis=0) if komsu else 0)
-    return t, p
-
-
-def uygun(t, b, etkin=True):
-    """b. ay modelinin adayları: en geç b. ay bilgisi, en çok MAX_GIRDI girdi; etkin=True ise en az MIN_GIRDI etkin girdi.
-    Katsayısı sıfırlanan girdi etkin sayılmaz."""
-    s = (t["BILGI_AY"] <= b) & (t["GIRDI_N"] <= MAX_GIRDI[b])
-    return s & (t["AKTIF"] >= MIN_GIRDI[b]) if etkin else s
-
-
-GRUPLAR = aday_gruplari()
-YAPI = {yapi_adi(g): g for m in GRUPLAR for g in m.girdi}  # yapı adı → girdi listesi
-HAM, P_VAL = saglam_tara(GRUPLAR, ANA_DUZEN, KOMSULAR)  # bütün adayların ölçüleri ve validasyon tahminleri
-ADAY = HAM[np.any([uygun(HAM, b) for b in MODEL_AY.values()], axis=0)]  # en az bir modelin girdi sınırına uyanlar
-ADAY = ADAY.sort_values("SAGLAM", kind="stable")
-SUTUN = ["YAPI", "AILE", "CEZA", "SAGLAM", "SKOR", "WMAPE", "EN_KOTU", "SINIR_ICI", "YON1", "KOR1", "ASIRI_UYUM", "PAY"]
-
-
-def goster(t, s=SUTUN):
-    """Aday tablosunu gösterir."""
-    tablo(t[s], {k: (lambda v, n=2 if k == "CEZA" else 1: tr(v, n)) for k in s if t[k].dtype == float})
-
-
-print(f"{binlik(len(HAM))} aday; {binlik(len(ADAY))} tanesinde en az {girdi_siniri_yaz(MIN_GIRDI)} etkin girdi var"
-      f" | {len(KOMSULAR)} komşu düzen")
+SIZINTI_SECIM = {}  # seçim dahil geleceği bozma farkı (0 olmalı)
+OYNATMA = {}  # hatalar: (o günkü seçim, seçilen model, güncel model)
 for ad, b in MODEL_AY.items():
-    print(f"\n{ad} model: her regresyon ailesinin en iyi skorlu adayı (kurallar henüz uygulanmadı)")
-    goster(ADAY[uygun(ADAY, b)].groupby("AILE", sort=False).head(1))
+    p, kayit = zamaninda_secim(b)
+    secilen_fold = [k for k in FOLDLAR if np.isfinite(p[k]).all()]
+    for isim, q in (("O GÜNKÜ SEÇİMİN HATASI %", p), ("SEÇİLEN MODELİN HATASI %", WF[ad]),
+                    ("GÜNCEL MODELİN HATASI %", GUNCEL)):
+        kayit[isim] = [wmape(Y[k], q[k]) for k in secilen_fold]
+    sart(secilen_fold, f"{ad} model hiçbir fold'da yeniden seçilemedi; havuzu ya da eğitimi genişletin.")
+    print(f"{ad} model")
+    tablo(kayit, sayi(kayit.columns[3:]))
+    s = np.concatenate(secilen_fold)
+    OYNATMA[ad] = [wmape(Y[s], q[s]) for q in (p, WF[ad], GUNCEL)]
+    print("  toplam: o günkü seçim %{} | seçilen model %{} | güncel model %{}".format(*map(tr, OYNATMA[ad])))
+    rng = rastgele()
+    SIZINTI_SECIM[ad] = max(en_buyuk_fark(zamaninda_secim(b, rng)[0], p) for _ in range(3))
+    print(f"  gelecek bozulunca seçim ve tahmin farkı {SIZINTI_SECIM[ad]:.0e} →"
+          f" {'sızıntı yok' if SIZINTI_SECIM[ad] == 0 else 'SIZINTI VAR'}\n")
+
+rng = rastgele()
+KONTROL_SECIM = en_buyuk_fark(*(zamaninda_secim(MODEL_AY[ERKEN], boz, sizdir=True)[0] for boz in (None, rng)))
+print(f"Kontrol (seçim bilerek geleceğe baksaydı): "
+      f"{f'fark {KONTROL_SECIM:.1e}' if np.isfinite(KONTROL_SECIM) else 'seçim tamamen değişti'} →"
+      f" test {'çalışıyor' if KONTROL_SECIM > 0 else 'ÇALIŞMIYOR'}")
+
+
+## 14 - Duyarlılık ve seçimin kararlılığı
+
+* **Tek tek:** seçilen model sabit, her satırda bir ayar değişir.
+* **Bütün düzenler:** seçilen model `DUZEN_DENEME`'deki başlangıç × fold × OOT uzunluğu birleşimlerinin hepsinde yeniden sınanır. Seçim bittikten sonra yapılır, seçime girmez. Düzenler aynı son kohortları paylaşır, bağımsız sınav sayılmaz.
+* **Kararlılık:** skor ağırlıkları ve kohortlar oynatılınca aynı yapı mı seçiliyor?
 
 
 
-## 9 - Model seçimi
-
-Seçim **yalnız validasyona** bakar. Kurallar sırayla uygulanır; sınırları `KURALLAR`'dadır:
-
-**Ön şart – girdi sayısı:** her fold'da katsayısı sıfırdan farklı en az `MIN_GIRDI`, toplamda en çok `MAX_GIRDI` girdi. İkisi de her model için ayrı verilebilir.
-
-1. **Katsayı yönü ve metrik katkısı:** öncül ve PD artınca 90_12 artar, KKB skoru artınca düşer. Başvuru metriği validasyonun iki yarısında da hatayı düşürür. *(Kapatılamaz.)*
-2. **Tek girdiye bağımlı değil:** en etkili girdinin payı hiçbir fold'da `TEK_GIRDI_PAYI_MAX`'ı aşmaz.
-3. **Aşırı uyum yok:** `ASIRI_UYUM_MAX`, `ARALIK_KATI_MAX`.
-4. **Naif tahminden iyi:** `NAIFTEN_IYI`; hata, kötü yarı ve fold sapması üçünde de.
-5. **Trend:** `YON_MIN`, `KOR_MIN`.
-6. **Gerçekleşenden sapma:** `KOTU_YARI_MAX`, `SINIR_ICI_MIN`.
-7. **Güncel modelden iyi:** `IYILESME_MIN`.
-
-**Karar:** kuralları geçenlerden, sağlam skoru en iyiye `YAKINLIK` kadar yakın olanların en az girdilisi; eşitlikte skoru en iyi olan. Bütün kuralları geçen yoksa en çok kuralı geçenler arasından seçilir ve bu yazılır; ama ön şart ile 1. ve 2. kurallar her durumda zorunludur.
+# 14 - DUYARLILIK VE SEÇİMİN KARARLILIĞI
+def ilk_3_haric(k, b, veri=None):
+    """Eğitim kohortları, ilk 3 kohort atılmış hâliyle."""
+    e = bilinen(k, b, veri)
+    return e[e >= 3]
 
 
-
-# 9 - MODEL SEÇİMİ (yalnız validasyon)
-IYI_CARPAN = 1 - (KURAL["IYILESME_MIN"] or 0) / 100  # güncel modelin hatasıyla çarpılınca izin verilen en büyük hata
-
-
-def hata_siniri(satirlar, y=Y, guncel=GUNCEL):
-    """Verilen kohortlarda, güncel modele göre izin verilen en büyük WMAPE (kural kapalıysa sınırsız)."""
-    return np.inf if KURAL["IYILESME_MIN"] is None else IYI_CARPAN * wmape(y[satirlar], guncel[satirlar])
-
-
-def en_az(v, sinir):
-    """v ≥ sınır mı? Sınır None ise kural kapalıdır, herkes geçer."""
-    return pd.Series(True, v.index) if sinir is None else v >= sinir
-
-
-def en_cok(v, sinir):
-    """v ≤ sınır mı? Sınır None ise kural kapalıdır, herkes geçer."""
-    return pd.Series(True, v.index) if sinir is None else v <= sinir
-
-
-def kapali(*adlar):
-    """Verilen kuralların hepsi None ise kural adına eklenecek yazı."""
-    return " (kapalı)" if all(KURAL[k] is None for k in adlar) else ""
-
-
-def kurallar(t, sinir=np.inf):
-    """Seçim kuralları sırayla: her sütun bir kural, her satır bir aday (True: geçti)."""
-    return pd.DataFrame({
-        "katsayı yönü doğru, başvuru metriği iki yarıda da kazandırıyor": t["YON"] & t["METRIK_OK"],
-        "tek girdiye bağımlı değil" + kapali("TEK_GIRDI_PAYI_MAX"): en_cok(t["PAY"], KURAL["TEK_GIRDI_PAYI_MAX"]),
-        "aşırı uyum yok" + kapali("ASIRI_UYUM_MAX", "ARALIK_KATI_MAX"):
-            en_cok(t["ASIRI_UYUM"], KURAL["ASIRI_UYUM_MAX"]) & (t["ARALIK_DISI"] == 0),
-        "naif tahminden iyi" + kapali("NAIFTEN_IYI"): t["NAIF_OK"] | (not KURAL["NAIFTEN_IYI"]),
-        "aylık trendi yakalıyor" + kapali("YON_MIN", "KOR_MIN"):
-            en_az(t["YON1"], KURAL["YON_MIN"]) & en_az(t["KOR1"], KURAL["KOR_MIN"]),
-        f"gerçekleşenden sapma ≤ %{KURAL['KOTU_YARI_MAX'] or CONFIG['KABUL_SINIRI']:.0f}"
-        + kapali("KOTU_YARI_MAX", "SINIR_ICI_MIN"):
-            en_cok(t["EN_KOTU"], KURAL["KOTU_YARI_MAX"]) & en_az(t["SINIR_ICI"], KURAL["SINIR_ICI_MIN"]),
-        ("güncel modelden düşük hata (kapalı)" if KURAL["IYILESME_MIN"] is None
-         else f"güncel modelden en az %{KURAL['IYILESME_MIN']:.0f} düşük hata"):
-            t["WMAPE"] <= sinir,
-    })
-
-
-def sade_sec(t, sinir=np.inf):
-    """En çok kuralı geçenlerden (ilk iki kural zorunlu), skoru en iyiye YAKINLIK kadar yakın olanların en sadesi."""
-    k = kurallar(t, sinir)
-    gecen = k.sum(axis=1).where(k.iloc[:, :2].all(axis=1), -1)
-    olcut = "SAGLAM" if "SAGLAM" in t else "SKOR"
-    t = t.assign(GECEN=gecen)[gecen == gecen.max()]
-    t = t[t[olcut] <= t[olcut].min() + CONFIG["YAKINLIK"]]
-    return t.sort_values(["GIRDI_N", olcut], kind="stable").iloc[0]
-
-
-def huni(ad):
-    """Kuralları sırayla geçen aday sayıları: [(kural, kalan aday)]."""
-    b = MODEL_AY[ad]
-    havuz = ADAY[uygun(ADAY, b)]
-    gecen = kurallar(havuz, hata_siniri(VAL)).cummin(axis=1)  # bir kuralda kalan aday sonrakilere giremez
-    return [(f"aday, en geç {b}. ay bilgisi", int(uygun(HAM, b, etkin=False).sum())),
-            (f"her fold'da en az {MIN_GIRDI[b]} etkin girdi", len(havuz)),
-            *[(k, int(v)) for k, v in gecen.sum().items()]]
-
-
-SECIM = {}  # model adı → validasyonun seçtiği aday
-sinir_yazisi = "kapalı" if KURAL["IYILESME_MIN"] is None else f"%{tr(hata_siniri(VAL))}"
-print(f"Validasyonda güncel modelin hatası %{tr(wmape(Y[VAL], GUNCEL[VAL]))}; adaylar için üst sınır {sinir_yazisi}")
-for ad, b in MODEL_AY.items():
-    havuz = ADAY[uygun(ADAY, b)]
-    sart(len(havuz), f"{ad} model için en az {MIN_GIRDI[b]} etkin girdili aday yok;"
-         " cezayı küçültün ya da havuzu genişletin.")
-    SECIM[ad] = sade_sec(havuz, hata_siniri(VAL))
-    sart(SECIM[ad]["GECEN"] > 0, "Zorunlu kuralları geçen aday yok; havuzu ya da dönemleri genişletin.")
-    print(f"\n{ad} model")
-    for kural, n in huni(ad):
-        print(f"   {binlik(n):>6}  {kural}")
-    if huni(ad)[-1][1] == 0:
-        print(f"   UYARI: bütün kuralları geçen aday yok; seçilen aday 7 kuralın {SECIM[ad]['GECEN']} tanesini geçiyor.")
-goster(pd.concat([SECIM[ad].to_frame().T.assign(MODEL=ad) for ad in MODEL_AY]).infer_objects(), ["MODEL", *SUTUN])
-
-### 9.1 OOT kontrolü ve son karar
-
-* Seçilen model OOT'de **bir kez** sınanır: hatası güncel modelden en az `IYILESME_MIN` düşük olmalıdır.
-* Geçemezse **başka aday aranmaz**; defter modeli kullanmamanızı yazar. Böylece OOT, model seçmek için kullanılmamış olur.
-* Tarafsız sınav `CANLI_BASLANGIC` ve sonrasıdır.
-
-**Ayar denerken dikkat:** OOT sonucuna bakıp ayarı ona göre değiştirmek de sızıntıdır. Ayarı validasyona göre seçin, OOT'ye en son bakın.
-
-
-# 9.1 OOT KONTROLÜ VE SON KARAR
-def ad_yaz(m):
-    """Modelin tam adı: girdiler, aile ve ceza."""
-    return f"{yapi_adi(m.girdi)} ({m.aile}" + (f", ceza {tr(m.ceza, 2)})" if m.ceza else ")")
-
-
-def donuk_model(b):
-    """CONFIG'de sabitlenmiş model; bu ay için kayıt yoksa None."""
-    kayit = CONFIG["DONUK"].get(b)
-    return Model(*kayit) if kayit else None
-
-
-KALDI_YAZISI = "KONTROLÜ GEÇEMEDİ, bu modeli kullanmayın"
-MODELLER, OOT_GECTI = {}, {}  # defterin bundan sonra kullandığı modeller; OOT kontrolünün sonucu
-for ad, b in MODEL_AY.items():
-    secilen, donuk = Model(YAPI[SECIM[ad]["YAPI"]], SECIM[ad]["AILE"], float(SECIM[ad]["CEZA"])), donuk_model(b)
-    sart(donuk or not CONFIG["DONDUR"], f"DONDUR açık ama DONUK'ta {b}. ay modeli yok.")
-    MODELLER[ad] = m = donuk if CONFIG["DONDUR"] else secilen
-    hata = wmape(Y[OOT], ileri(m, OOT)[OOT])
-    OOT_GECTI[ad] = bool(hata <= hata_siniri(OOT)) or not CONFIG["OOT_KONTROLU"]
-    print(f"{ad} model: {ad_yaz(m)}{' (sabitlenmiş)' if CONFIG['DONDUR'] else ''}")
-    print(f"   OOT hatası %{tr(hata)}, güncel model %{tr(wmape(Y[OOT], GUNCEL[OOT]))} →"
-          f" {'kontrol kapalı' if not CONFIG['OOT_KONTROLU'] else 'kontrolü geçti' if OOT_GECTI[ad] else KALDI_YAZISI}")
-    if donuk:
-        print("   28.12.2026'da sabitlenen modelle", "aynı" if secilen == donuk else f"farklı: {ad_yaz(donuk)}")
-
-## 10 - Formüller
-
-Bugün sonucu bilinen bütün kohortlarla öğrenilmiş son hâli. `LOG_DONUSUM` açılırsa katsayılar üs olur. Alttaki tablo, katsayıların fold'dan fold'a ne kadar değiştiğini ve her girdinin tahmindeki payını gösterir.
-
-
-# 10 - FORMÜLLER
-def katsayilar(model, egitim):
-    """Dönen: (sabit, {girdi: katsayı}, {girdi: pay %}); 90_12 yüzde, öncüller yüzde, metrikler kendi biriminde."""
-    sabit, k, standart = (v[0] for v in ogren(model, girdi_hazirla(model, kohortlar), Y, egitim))
-    pay = np.abs(standart) / max(np.abs(standart).sum(), 1e-12) * 100
-    metrik = np.array([g in TUM_METRIKLER for g in model.girdi])
-    if CONFIG["LOG_DONUSUM"]:  # çarpımlı formül: katsayılar üs olur
-        return 100 * np.exp(sabit) / 100 ** k[~metrik].sum(), dict(zip(model.girdi, k)), dict(zip(model.girdi, pay))
-    return sabit * 100, dict(zip(model.girdi, k * np.where(metrik, 100, 1))), dict(zip(model.girdi, pay))
-
-
-def katsayi_yaz(v):
-    """Katsayının yazılışı; 0,01'den küçük olanlar sıfır görünmesin diye 5 haneyle."""
-    return tr(v, 3 if abs(v) >= 0.01 or v == 0 else 5)
-
-
-def formul(model):
-    """Modelin açık formülü; katsayılar sonucu belli bütün kohortlardan."""
-    sabit, k, _ = katsayilar(model, OLGUN_NO)
-    if CONFIG["LOG_DONUSUM"]:
-        return f"90_12 = {tr(sabit, 3)}" + "".join(f" × {g}^({tr(v, 3)})" for g, v in k.items())
-    return f"90_12 = {tr(sabit, 3)}" + "".join(f" {'−' if v < 0 else '+'} {katsayi_yaz(abs(v))} × {g}" for g, v in k.items())
+def dene(ad, etiket, model, **secenek):
+    """Bir ayar değişince validasyon ve OOT hatası (tahmin edilebilen aynı kohortlarda seçilen modelle yan yana)."""
+    p, p_oot = ileri(model, VAL, **secenek), ileri(model, OOT, **secenek)
+    s = VAL[np.isfinite(p[VAL])]
+    return {"MODEL": ad, "DENEME": etiket, "VAL. KOHORT": len(s), "VAL. HATASI": wmape(Y[s], p[s]),
+            "SEÇİLEN MODEL, AYNI KOHORTLAR": wmape(Y[s], WF[ad][s]), "OOT HATASI": wmape(Y[OOT], p_oot[OOT])}
 
 
 satirlar = []
 for ad, m in MODELLER.items():
-    ondalik = "".join(f"; {g} ondalık: %2 = 0,02" for g in m.girdi if g.startswith(("PD", "MM")))
-    print(f"{ad} model ({m.aile}) | {formul(m)}   (öncüller yüzde{ondalik})")
-    for fold in [*FOLDLAR, None]:
-        sabit, k, pay = katsayilar(m, OLGUN_NO if fold is None else bilinen(fold[0], model_ayi(m)))
-        satirlar.append({
-            "MODEL": ad, "TAHMİN EDİLEN": "bugünkü formül" if fold is None else aralik(fold), "SABİT": tr(sabit, 3),
-            "KATSAYILAR": " | ".join(f"{g}: {katsayi_yaz(v)}" for g, v in k.items()),
-            "PAYLAR": " | ".join(f"{g}: %{tr(v, 0)}" for g, v in pay.items())
-        })
-tablo(pd.DataFrame(satirlar))
+    satirlar.append(dene(ad, "seçilen model", m))
+    satirlar += [dene(ad, f"{k} aylık fold", m, fold_ay=k) for k in range(1, 7) if k != FOLD_AY]
+    satirlar.append(dene(ad, "ilk 3 ay eğitimden atılırsa", m, egitim_sec=ilk_3_haric))
+    satirlar += [dene(ad, f"ceza {tr(c, 2)}", m._replace(ceza=c)) for c in CONFIG["CEZALAR"] if m.ceza and c != m.ceza]
+    if m.ceza:
+        satirlar.append(dene(ad, "aynı girdiler, doğrusal regresyon", m._replace(aile="Doğrusal", ceza=0.0)))
+tablo(pd.DataFrame(satirlar), sayi(("VAL. HATASI", "SEÇİLEN MODEL, AYNI KOHORTLAR", "OOT HATASI")), "-")
 
 
-## 11 - Performans ve güncel modelle kıyas
-
-Bütün tahminler walk-forward sınavındandır: her kohort yalnız o gün bilinenle tahmin edildi. Model validasyona bakılarak seçildiği için validasyon hatası iyimserdir; tarafsıza en yakın sayı OOT'dir.
-
-**Güncel model:** bugün kullanılan model. **Naif:** o gün sonucu belli son 6 kohortun ortalaması.
-
-
-# 11 - PERFORMANS VE GÜNCEL MODELLE KIYAS
-WF = {ad: val_oot_tahmin(m) for ad, m in MODELLER.items()}
-DONEMLER = {"Validasyon": VAL, "OOT": OOT, "Val. + OOT": VO}
-PF_KOLON = ("WMAPE", "MAKS", "SINIR_ICI", "SAPMA", "YON1", "KOR1", "YON3", "KOR3", "D1W")
-
-
-def donus_yaz(p, s):
-    """'bilinen dönüş / toplam dönüş' yazısı."""
-    return "{}/{}".format(*donus_noktasi(p, s))
-
-
-def perf_tablosu(seriler):
-    """Tahmin serilerinin (ad → seri) dönem dönem ölçüleri."""
-    return pd.DataFrame([{
-        "DÖNEM": donem, "MODEL": ad, "N": len(s), **{k: olc(p, s).get(k, np.nan) for k in PF_KOLON},
-        "DÖNÜŞ": donus_yaz(p, s), "YÜKSEK TAHMİN": f"{int((p[s] > Y[s]).sum())}/{len(s)}"
-    } for donem, s in DONEMLER.items() for ad, p in seriler.items()])
+def duzen_denemesi():
+    """Seçilen modeller sabit; başlangıç × fold × OOT uzunluğunun bütün birleşimlerinde OOT hatası."""
+    simdi = {**CONFIG, "FOLD_AY": FOLD_AY}
+    d = {k: sorted({*v, simdi[k]}) for k, v in CONFIG["DUZEN_DENEME"].items()}  # şu anki düzen de eklenir
+    satirlar = []
+    for baslangic in d["BASLANGIC"]:
+        veri = kohort_tablosu(baslangic)
+        y = veri[HEDEF].to_numpy(float)
+        g = np.array([guncel_oran.get(k, np.nan) for k in veri["DONEM_1"]])
+        for n in d["OOT_AY"]:
+            oot = np.flatnonzero(veri["OLGUN"])[-n:]
+            for f in d["FOLD_AY"]:
+                hata = {ad: wmape(y[oot], ileri(m, oot, f, veri)[oot])
+                        for ad, m in MODELLER.items()}
+                satirlar.append({"BASLANGIC": baslangic, "FOLD_AY": f, "OOT_AY": n, "GUNCEL": wmape(y[oot], g[oot]),
+                                 **hata})
+    t = pd.DataFrame(satirlar).dropna()  # eğitimi yetmeyen birleşim sayılmaz
+    for ad in MODELLER:
+        t[f"{ad} kazanç"] = (1 - t[ad] / t["GUNCEL"]) * 100  # güncel modele göre yüzde kaç düşük hata
+    return t
 
 
-def naif_tahmin(b, son=6):
-    """Her kohortun kendi tahmin gününde sonucu belli son 6 kohortun ortalaması."""
-    p = np.full(len(kohortlar), np.nan)
-    for k in VO:
-        p[k] = Y[bilinen(k, b)[-son:]].mean()
-    return p
+DUZEN = duzen_denemesi()
+hedef_kazanc = KURAL["IYILESME_MIN"] or 0
+DUZEN_IYI = {ad: int((DUZEN[f"{ad} kazanç"] >= hedef_kazanc).sum()) for ad in MODELLER}  # yeterince iyi olan düzen sayısı
+print(f"\n{len(DUZEN)} düzen birleşiminde OOT hatası")
+tablo(pd.DataFrame([{
+    "MODEL": ad, f"GÜNCEL MODELDEN EN AZ %{hedef_kazanc:.0f} İYİ": f"{DUZEN_IYI[ad]} / {len(DUZEN)}",
+    "OOT HATASI, ORTANCA": DUZEN[ad].median(), "EN KÖTÜ DÜZENDE": DUZEN[ad].max()
+} for ad in MODELLER]), sayi(("OOT HATASI, ORTANCA", "EN KÖTÜ DÜZENDE")))
 
 
-NAIF = {ad: naif_tahmin(model_ayi(m)) for ad, m in MODELLER.items()}
-SERILER = {**WF, "Güncel": GUNCEL}
-tablo(perf_tablosu({**SERILER, **{f"Naif ({ad})": p for ad, p in NAIF.items()}}), sayi(PF_KOLON), "-")
+def duyarlilik(model):
+    """Ayar değişince WMAPE kaç puan artıyor? {ayar: artış}; puan kartı en büyüğünü alır."""
+    p0, q0 = ileri(model, VAL), blok_cv(model, GEL)
 
+    def artis(p, temel, s):
+        """Aynı kohortlarda hata artışı (yalnız tahmin edilebilenlerde)."""
+        s = s[np.isfinite(p[s]) & np.isfinite(temel[s])]
+        return wmape(Y[s], p[s]) - wmape(Y[s], temel[s]) if len(s) else 0.0
 
-def zaman(s):
-    """Satır numaralarından tarih (grafik ekseni için)."""
-    return kohortlar["AY"].iloc[s].dt.to_timestamp()
-
-
-fig, ax = plt.subplots(figsize=(16, 5))
-yarim_ay = pd.Timedelta(days=15)
-ax.axvspan(zaman(OOT).iloc[0] - yarim_ay, zaman(OOT).iloc[-1] + yarim_ay, color=RENK["OOT"], lw=0)
-ax.plot(zaman(OLGUN_NO), Y[OLGUN_NO] * 100, color=RENK["GERCEK"], lw=2.6, marker="o", ms=4, label="Gerçekleşen")
-for ad, p in WF.items():
-    ax.plot(zaman(VO), p[VO] * 100, color=RENK[ad], lw=2, marker="o", ms=3, label=f"{ad} model")
-ax.plot(zaman(VO), GUNCEL[VO] * 100, color=RENK["GUNCEL"], lw=1.6, ls="--", label="Güncel model")
-ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"%{tr(v)}"))
-ax.xaxis.set_major_locator(mdates.MonthLocator(bymonth=(1, 4, 7, 10)))
-ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-ax.set_ylim(0, None)
-ax.set_title("Gerçekleşen ve walk-forward tahminler (gölgeli: OOT)", loc="left", fontweight="bold")
-ax.grid(axis="y", alpha=0.3)
-ax.spines[["top", "right"]].set_visible(False)
-ax.legend(loc="lower left", frameon=False)
-plt.tight_layout()
-plt.show()
-
-# Kohort kohort tahmin ve fark
-HATA = pd.DataFrame({
-    "KOHORT": DONEM[VO], "BÖLGE": np.where(np.isin(VO, OOT), "OOT", "Val."), "GERÇEKLEŞEN": Y[VO] * 100,
-    **{ad: p[VO] * 100 for ad, p in SERILER.items()},
-    **{f"{ad} fark %": (p[VO] / Y[VO] - 1) * 100 for ad, p in SERILER.items()}
-})
-farklar = [k for k in HATA.columns if k.endswith("fark %")]
-
-
-def boya(v):
-    """Kabul sınırını aşan farkı kırmızı ve kalın gösterir."""
-    return f"color:{RENK['GUNCEL']};font-weight:bold" if abs(v) > CONFIG["KABUL_SINIRI"] else ""
-
-
-print(f"Kohort kohort fark (kırmızı: ±%{CONFIG['KABUL_SINIRI']:.0f} dışında)")
-display(HATA.style.format({**sayi(["GERÇEKLEŞEN", *SERILER], 2), **sayi(farklar, 0, True)}).map(boya, subset=farklar)
-        .hide(axis="index"))
-
-
-## 12 - İstatistik testleri
-
-Validasyon + OOT kohortlarında. **Kohort sayısı az** ve validasyon seçimde kullanıldı; p değerleri iyimserdir. "Kanıt yok", iki model eşit demek değildir; veri farkı göstermeye yetmemiştir.
-
-
-# 12 - İSTATİSTİK TESTLERİ
-def hac(y, X, gecikme):
-    """Hataların birbirini izlemesine dayanıklı standart hatalı (Newey-West) regresyon."""
-    return sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": gecikme})
-
-
-def hln_dm(fark, h):
-    """Diebold-Mariano testi, Harvey-Leybourne-Newbold küçük örneklem düzeltmesiyle (iki yönlü p)."""
-    n = len(fark)
-    duzeltme = np.sqrt(max(n + 1 - 2 * h + h * (h - 1) / n, 0) / n)
-    return 2 * stats.t.sf(abs(hac(fark, np.ones(n), h - 1).tvalues[0] * duzeltme), n - 1)
-
-
-def hata_kazanci(p, s, referans):
-    """Referansa göre hata kazancı (yüzde puan); artıysa p gerçekleşene daha yakındır."""
-    return (np.abs(referans[s] - Y[s]) - np.abs(p[s] - Y[s])) * 100
-
-
-def pesaran_timmermann(y, p):
-    """Aylık yön isabeti, yönler bağımsız olsaydı beklenenden yüksek mi? (tek yönlü p)"""
-    dy, dp = np.diff(y), np.diff(p)
-    buyuk = np.abs(dy) > CONFIG["YON_TOLERANSI"]
-    a, b, n = dy[buyuk] > 0, dp[buyuk] > 0, buyuk.sum()
-    py, pp = a.mean(), b.mean()
-    beklenen = py * pp + (1 - py) * (1 - pp)  # şansla beklenen isabet
-    varyans = (beklenen * (1 - beklenen) / n
-               - ((2 * py - 1) ** 2 * pp * (1 - pp) + (2 * pp - 1) ** 2 * py * (1 - py)) / n
-               - 4 * py * pp * (1 - py) * (1 - pp) / n ** 2)
-    return stats.norm.sf(((a == b).mean() - beklenen) / np.sqrt(varyans)) if varyans > 0 else 1.0
-
-
-def sapma_p(e):
-    """Ortalama hata sıfırdan farklı mı? (HAC, p)"""
-    return hac(e, np.ones(len(e)), 6).pvalues[0]
-
-
-def mincer_zarnowitz(y, p):
-    """Tarafsızlık: gerçekleşen = sabit + eğim × tahmin; sabit 0, eğim 1 olmalı (HAC, p)."""
-    m = hac(y, sm.add_constant(p), 6)
-    return float(m.f_test((np.eye(2), np.array([0, 1]))).pvalue)
-
-
-def test_degerleri(ad):
-    """Bir modelin test sonuçları (puan kartı da buradan okur)."""
-    y, t, ufuk = Y[VO] * 100, WF[ad][VO] * 100, OLGUNLASMA_AY - model_ayi(MODELLER[ad])
-    guncele, naife = (hata_kazanci(WF[ad], VO, r) for r in (GUNCEL, NAIF[ad]))
+    diger_fold = 2 if FOLD_AY != 2 else 1
     return {
-        "iyi": guncele.mean() > 0, "iyi_naif": naife.mean() > 0,
-        "dm": hln_dm(guncele, ufuk), "wil": stats.wilcoxon(guncele).pvalue, "dm_naif": hln_dm(naife, ufuk),
-        "pt": pesaran_timmermann(y / 100, t / 100), "sapma": sapma_p(t - y), "mz": mincer_zarnowitz(y, t),
-        "lb": acorr_ljungbox(t - y, lags=[min(6, len(y) // 2)])["lb_pvalue"].iloc[0]
+        f"{diger_fold} aylık fold": max(artis(ileri(model, VAL, diger_fold), p0, VAL),
+                                        artis(blok_cv(model, GEL, 1), q0, GEL)),
+        "ilk 3 ay eğitimden atılırsa": artis(ileri(model, VAL, egitim_sec=ilk_3_haric), p0, VAL),
+        "blok CV'de 3 ay ambargo": artis(blok_cv(model, GEL, ambargo=3), q0, GEL)
     }
 
 
-def test_satirlari(p):
-    """Test tablosu: (test, soru, p değeri, sonuç)."""
-    kanit = lambda k: "kanıt var" if k else "kanıt yok"
-    sorun = lambda k: "sorun var" if k else "sorun görünmüyor"
+def secim_kararliligi(b):
+    """Skor ağırlıkları oynatılır, validasyondan bir blok atılır, seçim yinelenir. Dönen: kazananların payı (%)."""
+    rng, say = rastgele(), Counter()
+    w0 = np.array(list(CONFIG["AGIRLIK"].values()))
+    sec = (uygun(HAM, b) & kurallar(HAM).iloc[:, :2].all(axis=1)).to_numpy()
+    t, bloklar = HAM.loc[sec].drop(columns="SAGLAM"), foldlar(VAL, CONFIG["BLOK_AY"])
+    for _ in range(CONFIG["TEKRAR"]):
+        w = rng.dirichlet(np.maximum(w0, 1e-6) * 20)  # büyük çarpan = ağırlıklar az oynar
+        kalan = np.setdiff1d(VAL, bloklar[rng.integers(len(bloklar))])
+        x = olc(P_VAL[sec], kalan, trend=True)
+        x["SKOR"] = sum(a * x[k] for a, k in zip(w, CONFIG["AGIRLIK"]))
+        yeni = t.assign(**{k: x[k] for k in ("SKOR", "WMAPE", "EN_KOTU", "SINIR_ICI", "YON1", "KOR1")})
+        say[sade_sec(yeni, hata_siniri(kalan))["YAPI"]] += 1
+    return pd.Series(say).sort_values(ascending=False) / CONFIG["TEKRAR"] * 100
+
+
+DUYARLILIK = {ad: duyarlilik(m) for ad, m in MODELLER.items()}
+KARARLILIK = {ad: secim_kararliligi(b) for ad, b in MODEL_AY.items()}
+print(f"\nAğırlıklar ve kohortlar {CONFIG['TEKRAR']} kez oynatılınca en çok kazanan yapılar")
+for ad, s in KARARLILIK.items():
+    print(f"  {ad} model:", " | ".join(f"{a} %{v:.0f}" for a, v in s.head(4).items()))
+
+
+
+## 15 - Puan kartı (100 üzerinden)
+
+Ağırlıklar ve sınırlar Bölüm 2.3'tedir. **Ön koşullardan** biri bile sağlanmazsa model geçemez. Puan geçmiş sınavların karnesidir, canlıya alma onayı değildir.
+
+
+# 15 - PUAN KARTI
+def puan_payi(deger, tam, sifir, tur):
+    """Alınan puanın payı (0-1). Doğrusal: iki sınır arası orantılı. Basamak: tam sınırda 1, sıfır sınırında 0,5."""
+    if tur == "doğrusal":
+        return float(np.clip((deger - sifir) / (tam - sifir), 0, 1))
+    yon = 1 if tam > sifir else -1  # sınır yukarıdaysa büyük değer, aşağıdaysa küçük değer iyidir
+    return 1.0 if yon * deger >= yon * tam else 0.5 if yon * deger >= yon * sifir else 0.0
+
+
+def kart_degerleri(ad):
+    """Puan kartındaki her ölçünün değeri."""
+    model, p = MODELLER[ad], WF[ad]
+    val, oot, hepsi = (olc(p, s, trend=True) for s in (VAL, OOT, VO))
+    test = TEST_P[ad]
+    ortalama = np.full(len(kohortlar), np.nan)  # en yalın tahmin: o gün bilinen kohortların ortalaması
+    for fold in FOLDLAR:
+        ortalama[fold] = Y[bilinen(fold[0], model_ayi(model))].mean()
+    bilinen_donus, donus_n = donus_noktasi(p, VO)
+    return {
+        "Validasyon WMAPE": val["WMAPE"],
+        "OOT WMAPE": oot["WMAPE"],
+        "Validasyonun kötü yarısının WMAPE'si": val["EN_KOTU"],
+        "Kabul sınırı içinde kalan kohort (%)": hepsi["SINIR_ICI"],
+        "Blok CV WMAPE": olc(blok_cv(model, GEL), GEL)["WMAPE"],
+        "Dönüş noktası isabeti (%)": 100 * bilinen_donus / max(donus_n, 1),
+        "1 aylık yön isabeti (%)": hepsi["YON1"],
+        "3 aylık yön isabeti (%)": hepsi["YON3"],
+        "1 aylık değişim korelasyonu": hepsi["KOR1"],
+        "3 aylık değişim korelasyonu": hepsi["KOR3"],
+        "Aylık değişim hatası (D1W)": hepsi["D1W"],
+        "Oynaklık farkı": hepsi["OYNAKLIK_FARKI"],
+        "Validasyonda iyileşme (%)": 100 * (1 - val["WMAPE"] / wmape(Y[VAL], GUNCEL[VAL])),
+        "OOT'de iyileşme (%)": 100 * (1 - oot["WMAPE"] / wmape(Y[OOT], GUNCEL[OOT])),
+        "Diebold-Mariano p": test["dm"] if test["iyi"] else 1.0,  # güncel modelden kötüyse puan yok
+        "Pesaran-Timmermann p": test["pt"],
+        "Beceri: bilinen kohort ortalamasına karşı":
+            1 - ((p[VO] - Y[VO]) ** 2).sum() / ((ortalama[VO] - Y[VO]) ** 2).sum(),
+        "Ortalama sapma p": test["sapma"],
+        "Mincer-Zarnowitz p": test["mz"],
+        "Hedef karıştırma p": KARISTIRMA[ad],
+        "Sahte girdilerle arama p": SAHTE_P[ad],
+        "Seçim kararlılığı (%)": KARARLILIK[ad].get(yapi_adi(model.girdi), 0),
+        "Duyarlılık: en büyük artış (puan)": max(DUYARLILIK[ad].values()),
+        "OOT − validasyon farkı (puan)": oot["WMAPE"] - val["WMAPE"],
+    }
+
+
+def on_kosullar(ad, m):
+    """Ön koşullar: biri bile sağlanmazsa model geçemez."""
+    katsayi = ogren(m, girdi_hazirla(m, kohortlar), Y, OLGUN_NO)[1][0]
+    return {
+        "Geleceği bozma farkı 0": SIZINTI[ad] == 0 and SIZINTI_SECIM[ad] == 0,
+        "Test bilerek konan sızıntıyı yakalıyor": min(KONTROL, KONTROL_SECIM) > 0,
+        "OOT bozulunca seçim değişmiyor": OOT_FARK == 0,
+        "90+ girdi yok": not any("_90_" in kolon_adi(g) for g in m.girdi),
+        f"En az {girdi_siniri_yaz(MIN_GIRDI)} etkin girdi": (np.abs(katsayi) > 1e-9).sum() >= MIN_GIRDI[MODEL_AY[ad]],
+        "Katsayı yönleri doğru": all(k * BEKLENEN_YON.get(g, 0) >= 0 for g, k in zip(m.girdi, katsayi)),
+    }
+
+
+def kart_yaz(ad_olcu, v):
+    """Ölçü değerinin yazımı."""
+    return p_yaz(v) if ad_olcu.endswith(" p") else tr(v, 2 if ad_olcu.startswith("Beceri") else 1)
+
+
+KART = pd.DataFrame(PUAN_KARTI, columns=["GRUP", "ÖLÇÜ", "AĞIRLIK", "TAM PUAN", "SIFIR PUAN", "TÜR"])
+KOSUL = pd.DataFrame({ad: on_kosullar(ad, m) for ad, m in MODELLER.items()})
+for ad in MODELLER:
+    deger = kart_degerleri(ad)
+    sart(set(KART["ÖLÇÜ"]) <= set(deger), f"PUAN_KARTI'nda tanınmayan ölçü: {set(KART['ÖLÇÜ']) - set(deger)}")
+    KART[ad] = [kart_yaz(k, deger[k]) for k in KART["ÖLÇÜ"]]
+    KART[f"{ad} puan"] = [s.AĞIRLIK * puan_payi(deger[s.ÖLÇÜ], *s[4:7]) for s in KART.itertuples()]
+puan_kolonlari = [f"{ad} puan" for ad in MODELLER]
+PUAN = {ad: KART[f"{ad} puan"].sum() for ad in MODELLER}
+GECTI = {ad: bool(PUAN[ad] >= CONFIG["GECME_NOTU"] and KOSUL[ad].all()) for ad in MODELLER}
+
+print("Ön koşullar")
+display(KOSUL.replace({True: "tamam", False: "KALDI"}))
+sinir_yaz = lambda v: tr(v, 2) if 0 < abs(v) < 1 else tr(v, 0)
+tablo(KART, {**sayi(puan_kolonlari), "TAM PUAN": sinir_yaz, "SIFIR PUAN": sinir_yaz})
+display(KART.groupby("GRUP", sort=False)[["AĞIRLIK", *puan_kolonlari]].sum().style.format(sayi(puan_kolonlari)))
+for ad in MODELLER:
+    print(f"{ad} model: {tr(PUAN[ad])} / 100 → {'GEÇTİ' if GECTI[ad] else 'KALDI'}"
+          f" (geçme notu {CONFIG['GECME_NOTU']})")
+
+
+
+## 16 - Gelecek tahmini ve izleme
+
+12 ayı dolmamış kohortların 12. ay tahmini; katsayılar sonucu bilinen bütün kohortlardan öğrenilir.
+
+* **%80 hata bandı:** her kohort sırayla dışarıda bırakılır; bu hataların dağılımından iki yana eşit bir bant kurulur.
+* **Aralık dışı:** eğitimde görülmemiş kadar düşük ya da yüksek girdiler. Bu aylarda tahmin yön olarak okunmalıdır.
+* **Biriken 90+:** kohortun bugüne kadarki 90+ oranı. Yalnız uyarı içindir; modele, seçime ve puana girmez.
+
+**Aylık kullanım:** `BILGI_AYI` bir ay ilerletilir, `DONDUR = True` yapılır, güncel modelin yeni tahmini 2.2'ye eklenir. Model yılda bir, ya da "bandın dışında" uyarısı iki ay üst üste sürerse yeniden seçilir. Yeni kohortların sonucu gelene kadar model, güncel modelin yanında **gölge** olarak izlenir.
+
+
+
+# 16 - GELECEK TAHMİNİ VE İZLEME
+def hata_bandi(model, e):
+    """%80 tahmin bandı, çarpan olarak (alt, üst). √(1 + 1/n) ve t dağılımı küçük örnek payıdır."""
+    p = blok_cv(model, e, 1)[e]
+    if (p <= 0).any():  # sıfır ya da eksi tahminle bant kurulamaz
+        return np.nan, np.nan
+    hata = np.log(Y[e] / p)
+    n = len(e)
+    genislik = stats.t.ppf(0.90, n - 1) * hata.std(ddof=1) * np.sqrt(1 + 1 / n)
+    return float(np.exp(-genislik)), float(np.exp(genislik))
+
+
+def bant_kapsamasi(ad):
+    """Bant geçmişte ne kadar tuttu? Her fold'da bant yalnız o gün bilinenle kurulur. Dönen: (tutan, toplam)."""
+    m, icinde = MODELLER[ad], {}
+    for fold in FOLDLAR:
+        alt, ust = hata_bandi(m, bilinen(fold[0], model_ayi(m)))
+        if np.isfinite(alt):
+            icinde.update({k: alt <= Y[k] / WF[ad][k] <= ust for k in fold})
+    return sum(icinde.values()), len(icinde)
+
+
+def aralik_disi(model, satirlar):
+    """Her kohort için, eğitimde görülen aralığın dışında kalan girdiler."""
+    degerler = {k: kohortlar[kolon_adi(k)].to_numpy(float) for k in dict.fromkeys(model.girdi)}
+    return [[g for g, v in degerler.items() if v[k] > v[OLGUN_NO].max() or v[k] < v[OLGUN_NO].min()] for k in satirlar]
+
+
+# Tahmin edilecek kohortlar: erken modelin girdileri hazır, sonucu henüz belli değil
+erken_girdiler = [kolon_adi(k) for k in MODELLER[ERKEN].girdi]
+TAHMIN_NO = np.flatnonzero(~kohortlar["OLGUN"] & kohortlar[erken_girdiler].notna().all(axis=1))
+BIRIKEN = kohortlar["BIRIKEN"].to_numpy(float) * 100
+GELECEK, BANT = {}, {}  # model adı → tahminler (%) ve bant çarpanları
+TAHMIN = pd.DataFrame({"KOHORT": DONEM[TAHMIN_NO], "GÖZLENEN AY": kohortlar["GOZLENEN_AY"].iloc[TAHMIN_NO].to_numpy()})
+for ad, m in MODELLER.items():
+    p = tahmin_et(m, girdi_hazirla(m, kohortlar), Y, OLGUN_NO, TAHMIN_NO)[0] * 100
+    GELECEK[ad] = pd.Series(p, index=TAHMIN_NO)
+    alt, ust = BANT[ad] = hata_bandi(m, OLGUN_NO)
+    TAHMIN[ad] = p
+    TAHMIN[f"{ad} bant"] = [f"{tr(v * alt, 2)} – {tr(v * ust, 2)}" if np.isfinite(v) else "-" for v in p]
+    TAHMIN[f"{ad} aralık dışı"] = [", ".join(g) if np.isfinite(v) else "" for g, v in zip(aralik_disi(m, TAHMIN_NO), p)]
+    print("{} model: %80 bandı geçmişte {}/{} kohortta tuttu".format(ad, *bant_kapsamasi(ad)))
+TAHMIN["Güncel model"] = GUNCEL[TAHMIN_NO] * 100
+TAHMIN["Biriken 90+ (kontrol)"] = BIRIKEN[TAHMIN_NO]
+tablo(TAHMIN, sayi([*MODELLER, "Güncel model", "Biriken 90+ (kontrol)"], 2), "-")
+
+
+def uyarilar(ad):
+    """İzleme kuralları: [(kural, ayrıntı)]; ayrıntı boşsa uyarı yoktur."""
+    m, p, g, son6 = MODELLER[ad], WF[ad], GELECEK[ad].dropna(), OLGUN_NO[-6:]
+    disarda = []
+    for k in OLGUN_NO[-3:]:  # her kohort, kendi gününde kurulan bantla
+        alt, ust = hata_bandi(m, bilinen(k, model_ayi(m)))
+        if not alt <= Y[k] / p[k] <= ust:
+            disarda.append(str(DONEM[k]))
+    ayni_yon = abs(np.sign(p[son6] - Y[son6]).sum()) == len(son6)
     return [
-        ("Diebold-Mariano (HLN)", "Güncel modelden iyi mi?", p["dm"], kanit(p["iyi"] and p["dm"] < 0.05)),
-        ("Wilcoxon", "Güncel modelden iyi mi? (sıra)", p["wil"], kanit(p["iyi"] and p["wil"] < 0.05)),
-        ("Diebold-Mariano (HLN)", "Naif tahminden iyi mi?", p["dm_naif"], kanit(p["iyi_naif"] and p["dm_naif"] < 0.05)),
-        ("Pesaran-Timmermann", "Aylık yön isabeti şanstan iyi mi?", p["pt"], kanit(p["pt"] < 0.05)),
-        ("Ortalama sapma (HAC)", "Sürekli yüksek ya da düşük mü?", p["sapma"], sorun(p["sapma"] < 0.05)),
-        ("Mincer-Zarnowitz (HAC)", "Tahmin tarafsız mı?", p["mz"], sorun(p["mz"] < 0.05)),
-        ("Ljung-Box", "Hatalar birbirini izliyor mu?", p["lb"], sorun(p["lb"] < 0.05)),
+        ("Girdi eğitim aralığının dışında",
+         ", ".join(f"{DONEM[k]} ({', '.join(v)})" for k, v in zip(g.index, aralik_disi(m, g.index)) if v)),
+        ("Son 3 sonuçtan en az 2'si bandın dışında", ", ".join(disarda) if len(disarda) >= 2 else ""),
+        ("Son 6 sonuçta hata hep aynı yönde", "evet" if ayni_yon else ""),
+        ("Biriken 90+ şimdiden tahmini geçti", ", ".join(str(DONEM[k]) for k in g.index if BIRIKEN[k] > g[k])),
     ]
 
 
-def kirmizi(*kotu):
-    """Verilen yazıları tabloda kırmızı ve kalın gösterir."""
-    return lambda v: f"color:{RENK['GUNCEL']};font-weight:bold" if v in kotu else ""
+IZLEME = pd.DataFrame([{"MODEL": ad, "KURAL": kural, "DURUM": "UYARI" if ayrinti else "tamam", "AYRINTI": ayrinti or "-"}
+                       for ad in MODELLER for kural, ayrinti in uyarilar(ad)])
+display(IZLEME.style.map(kirmizi("UYARI"), subset=["DURUM"]).hide(axis="index"))
 
 
-with warnings.catch_warnings():
-    warnings.simplefilter("ignore")  # az kohortta normal yaklaşım uyarıları
-    TEST_P = {ad: test_degerleri(ad) for ad in MODELLER}
-TEST = pd.DataFrame([{"MODEL": ad, "TEST": a, "SORU": s, "p": p_yaz(p), "SONUÇ": c}
-                     for ad in MODELLER for a, s, p, c in test_satirlari(TEST_P[ad])])
-display(TEST.style.map(kirmizi("sorun var", "kanıt yok")).hide(axis="index"))
+
+## 17 - Özet ve yorum
+
+Bu bölümü kod yazar; ayar ya da veri değişince kendiliğinden yenilenir.
 
 
+
+# 17 - ÖZET VE YORUM
+def ozet_tablosu():
+    """İki model ve güncel model yan yana."""
+    satirlar = []
+    for ad, p in {**WF, "Güncel model": GUNCEL}.items():
+        biz = ad in MODELLER
+        satirlar.append({
+            "MODEL": ad, "FORMÜL": formul(MODELLER[ad]) if biz else "-",
+            "VALİDASYON HATASI": f"%{tr(wmape(Y[VAL], p[VAL]))}", "OOT HATASI": f"%{tr(wmape(Y[OOT], p[OOT]))}",
+            "DÖNÜŞ (VAL. / VAL.+OOT)": f"{donus_yaz(p, VAL)} · {donus_yaz(p, VO)}",
+            "YÜKSEK TAHMİN": f"{int((p[VO] > Y[VO]).sum())}/{len(VO)}",
+            "PUAN": f"{tr(PUAN[ad])} ({'geçti' if GECTI[ad] else 'kaldı'})" if biz else "-"
+        })
+    return pd.DataFrame(satirlar)
+
+
+def yorum(ad):
+    """Modelin güçlü ve zayıf yanları, sonuçlardan yazılır."""
+    p, m, n = WF[ad], MODELLER[ad], len(VO)
+    val, oot, g_val, g_oot = (wmape(Y[s], q[s]) for q in (p, GUNCEL) for s in (VAL, OOT))
+    yuksek, sapma = int((p[VO] > Y[VO]).sum()), (p[VO] - Y[VO]).mean() / Y[VO].mean() * 100
+    fark = lambda a, b: f"%{abs(1 - a / b) * 100:.0f} daha {'düşük' if a <= b else 'YÜKSEK'}"
+    c = [f"**Güncel modele karşı:** hata validasyonda {fark(val, g_val)}, OOT'de {fark(oot, g_oot)}.",
+         "**Trend:** yön değiştiren {1} ayın {0} tanesini bildi (güncel model {2}).".format(
+             *donus_noktasi(p, VO), donus_yaz(GUNCEL, VO))]
+    pay = katsayilar(m, OLGUN_NO)[2]
+    c.append("**Girdilerin payı:** " + ", ".join(f"{g} %{v:.0f}" for g, v in pay.items()) + ".")
+    satir = HAM[(HAM["YAPI"] == yapi_adi(m.girdi)) & (HAM["AILE"] == m.aile) & (HAM["CEZA"] == m.ceza)]
+    kalan = [k for k, v in kurallar(satir, hata_siniri(VAL)).iloc[0].items() if not v] if len(satir) else []
+    if kalan:
+        c.append(f"**Geçemediği karar kuralı:** {'; '.join(kalan)}.")
+    if not OOT_GECTI[ad]:
+        c.append("**OOT kontrolünü geçemedi:** bu modeli kullanmayın.")
+    if yuksek >= 0.75 * n or yuksek <= 0.25 * n:
+        c.append(f"**Tek yöne sapıyor:** {n} kohortun {yuksek} tanesinde yüksek tahmin,"
+                 f" ortalama sapma {'+' if sapma > 0 else '−'}%{tr(abs(sapma))}.")
+    if oot > 1.5 * val:
+        c.append(f"**OOT hatası validasyondan yüksek:** beklenen hata %{tr(val)} değil, %{tr(oot)} civarıdır.")
+    if PUAN[ad] < CONFIG["GECME_NOTU"] + 2:  # notun altında ya da sınıra çok yakın
+        zayif = KART.assign(kayip=KART["AĞIRLIK"] - KART[f"{ad} puan"]).nlargest(3, "kayip")["ÖLÇÜ"]
+        c.append(f"**Puan {tr(PUAN[ad])} (geçme notu {CONFIG['GECME_NOTU']}).**"
+                 f" En çok kaybettiren ölçüler: {', '.join(zayif)}.")
+    o_gun, bu, guncel = map(tr, OYNATMA[ad])
+    c.append(f"**Seçim az veriye dayanıyor:** model her fold'da o günkü bilgiyle yeniden seçilseydi hata %{o_gun} olurdu"
+             f" (aynı kohortlarda bu model %{bu}, güncel model %{guncel}).")
+    return f"**{ad} model** ({m.aile}): `{formul(m)}`\n\n" + "\n".join(f"* {s}" for s in c)
+
+
+tablo(ozet_tablosu())
+display(Markdown("\n\n".join(map(yorum, MODELLER))))
+kisalan = [f"{k} {CONFIG[k]} yerine {v}" for k, v in (("MIN_TRAIN", MIN_TRAIN), ("FOLD_AY", FOLD_AY)) if v != CONFIG[k]]
+if kisalan:
+    display(Markdown(f"**Düzen uyumu:** veri yetmediği için {', '.join(kisalan)} kullanıldı."))
+sizinti_yok = KOSUL.iloc[:3].to_numpy().all()
+display(Markdown(
+    f"**Veri sızıntısı:** {'bütün testler temiz' if sizinti_yok else 'TESTLERDEN BİRİ KALDI, sonuçları kullanmayın'}.\n\n"
+    f"**Sınırlar:** validasyon {len(VAL)}, OOT {len(OOT)} kohort; veri az, küçük farklar şansa bağlı olabilir."
+    f" OOT seçimde kullanılmadı, yalnız sonda kontrol edildi; tarafsız sınav {CONFIG['CANLI_BASLANGIC']} ve sonrasıdır."))
+
+
+
+### 17.1 Mail özeti
+
+Direktöre gönderilen maildeki tablo ve cümleler; bütün sayılar bu çalıştırmadan gelir. Başlangıç kıyasında seçim baştan yapılır: aynı adaylar, kurallar ve OOT ayları, yalnız eğitim `KIYAS_BASLANGIC` ayından başlar.
+
+
+
+# 17.1 MAİL ÖZETİ
+def degisken_yaz(m):
+    """Modelin değişkenleri, maildeki yazılışıyla: '30_2, kalibre PD (3 aylık ort.)'."""
+    metrik_adi = {"KKB": "KKB skoru", "MM": "MM skoru", "PD": "kalibre PD", "LIMIT": "ortalama limit"}
+    adlar = {**metrik_adi, **{f"{k}3": f"{v} (3 aylık ort.)" for k, v in metrik_adi.items()}}
+    return ", ".join(adlar.get(g, g) for g in m.girdi)
+
+
+def baslangic_kiyasi(baslangic):
+    """Eğitim başka bir aydan başlasaydı seçilecek modeller ve OOT hataları: {model adı: (model, hata)}."""
+    ana = duzen(baslangic)
+    veri, satirlar = ana["veri"], ana["satirlar"]
+    y, oot = veri[HEDEF].to_numpy(float), np.flatnonzero(veri["OLGUN"])[-CONFIG["OOT_AY"]:]
+    guncel = np.array([guncel_oran.get(k, np.nan) for k in veri["DONEM_1"]])
+    sart(len(satirlar) >= CONFIG["MIN_TREND_KOHORT"], f"KIYAS_BASLANGIC {baslangic} çok geç: validasyon kısa kalıyor.")
+    t = saglam_tara(GRUPLAR, ana, komsu_duzenler(ana) if CONFIG["KOMSU_PAYI"] else [])[0]
+    t, sonuc = t.sort_values("SAGLAM", kind="stable"), {}
+    for ad, b in MODEL_AY.items():
+        s = sade_sec(t[uygun(t, b)], hata_siniri(satirlar, y, guncel))
+        if s["GECEN"] < 0:  # zorunlu kuralları geçen aday yok
+            continue
+        m = Model(YAPI[s["YAPI"]], s["AILE"], float(s["CEZA"]))
+        sonuc[ad] = (m, wmape(y[oot], ileri(m, oot, veri=veri)[oot]))
+    return sonuc
+
+
+tablo(pd.DataFrame([{
+    "": f"{ad} model" if ad in MODELLER else ad, "Değişkenler": degisken_yaz(MODELLER[ad]) if ad in MODELLER else "–",
+    "Validasyon hatası": f"%{tr(wmape(Y[VAL], p[VAL]))}", "OOT hatası": f"%{tr(wmape(Y[OOT], p[OOT]))}",
+    "Yakalanan dönüş": donus_yaz(p, VO)
+} for ad, p in {**WF, "Güncel model": GUNCEL}.items()]))
+print(f"Hata: WMAPE | validasyon {aralik(VAL)} | OOT {aralik(OOT)} | dönüş: validasyon + OOT")
+
+if CONFIG["KIYAS_BASLANGIC"] and CONFIG["KIYAS_BASLANGIC"] != CONFIG["BASLANGIC"]:
+    KIYAS = baslangic_kiyasi(CONFIG["KIYAS_BASLANGIC"])
+    print(f"\nEğitim {CONFIG['BASLANGIC']} yerine {CONFIG['KIYAS_BASLANGIC']} ayından başlasaydı OOT hatası:")
+    for ad, (m, hata) in KIYAS.items():
+        print(f"  {ad} model: %{tr(hata)} (şimdi %{tr(wmape(Y[OOT], WF[ad][OOT]))}) | seçilecek model: {ad_yaz(m)}")
+
+
+
+## 18 - Sunum slaytları
+
+Sunumun 11 sayfası sırasıyla aşağıdadır. Sayılar, başlıklar ve grafikler yukarıdaki hücrelerden gelir; ayar ya da veri değişince slaytlar da kendiliğinden yenilenir. İlk hücre ortak görünümü kurar, sonraki her hücre bir slayt çizer; son hücre hepsini tek PDF dosyasına kaydeder (`SUNUM_PDF`).
+
+
+# 18 - SUNUM: ortak görünüm ve sayfa düzeni
+RENK.update({"MAVI": "#2F6DB5", "YESIL": "#22805F", "GRI": "#A3ACBA", "YAZI": "#4A5568", "IZGARA": "#C6CCD7",
+             "TAHMIN": "#E8F3EE", "SOLUK": "#AEB8C8", "KUTU": "#F1F4F8", "SERIT": "#EEF2F7"})
+TURUNCU, MOR, SOLUK = RENK["TURUNCU"], RENK["MOR"], RENK["SOLUK"]
+KURULU = {f.name for f in font_manager.fontManager.ttflist}
+YAZI_TIPI = next((f for f in ("Arial", "Liberation Sans", "Helvetica", "Arimo") if f in KURULU), "DejaVu Sans")
+YAZI_ORANI = 0.84 if YAZI_TIPI == "DejaVu Sans" else 1  # DejaVu harfleri geniştir; sığması için küçültülür
+STIL = {
+    "font.family": YAZI_TIPI, "font.size": 12, "text.color": RENK["GERCEK"], "axes.labelcolor": RENK["YAZI"],
+    "xtick.color": RENK["YAZI"], "ytick.color": RENK["YAZI"], "axes.edgecolor": RENK["IZGARA"],
+    "axes.spines.top": False, "axes.spines.right": False, "axes.spines.left": False,
+    "xtick.major.size": 0, "ytick.major.size": 0,
+    "mathtext.fontset": "custom", "mathtext.rm": YAZI_TIPI, "mathtext.bf": f"{YAZI_TIPI}:bold"  # formüldeki üsler
+}
+SAYFA, GRAFIK, KENAR = (13.333, 7.5), (14, 6.55), 0.5  # sayfa ve grafik boyutu, kenar boşluğu (inç)
+SLAYT_SAYISI = 11
+KESIK = (0, (5, 3))  # kesikli çizgi: güncel model
+SLAYTLAR = {}  # sayfa numarası → (başlık, alt başlık, dipnot, grafiğin PNG'si)
+
+
+def sayfa_ciz(no):
+    """Saklanan slaytı başlık, dipnot ve sayfa numarasıyla sayfaya yerleştirir."""
+    (baslik, alt, dipnot, grafik), (en, boy), sayfa = SLAYTLAR[no], SAYFA, plt.figure(figsize=SAYFA)
+    genislik = en - 2 * KENAR
+    yukseklik = genislik * GRAFIK[1] / GRAFIK[0]
+    ax = sayfa.add_axes([KENAR / en, 1 - (1.2 + yukseklik) / boy, genislik / en, yukseklik / boy])
+    ax.imshow(plt.imread(io.BytesIO(grafik), format="png"), aspect="auto")
+    ax.axis("off")
+    for x, y, yazi, punto, bicim in [
+        (KENAR, boy - 0.63, baslik, 24, {"fontweight": "bold"}),
+        (KENAR, boy - 1.02, alt, 12.5, {"color": RENK["YAZI"]}),
+        (KENAR, 0.27, f"{no} / {SLAYT_SAYISI}", 10.5, {"color": "#6B7280"}),
+        (1.25, 0.27, dipnot, 11, {"color": RENK["YAZI"]}),
+    ]:
+        sayfa.text(x / en, y / boy, yazi, va="center", fontsize=punto * YAZI_ORANI, **bicim)
+    return sayfa
+
+
+def slayt(no, ciz, baslik, alt="", dipnot=""):
+    """Grafiği çizer, sayfaya yerleştirir, gösterir ve saklar."""
+    with plt.rc_context(STIL):
+        fig, grafik = ciz(), io.BytesIO()
+        for yazi in fig.findobj(Text) if YAZI_ORANI < 1 else ():
+            yazi.set_fontsize(yazi.get_fontsize() * YAZI_ORANI)
+        fig.savefig(grafik, format="png", dpi=230, facecolor="white")
+        plt.close(fig)
+        SLAYTLAR[no] = (baslik, alt, dipnot, grafik.getvalue())
+        sayfa, cikti = sayfa_ciz(no), io.BytesIO()
+        sayfa.savefig(cikti, format="png", dpi=130, facecolor="white")
+        plt.close(sayfa)
+    display(Image(data=cikti.getvalue(), width=1100))
+
+
+def ay_adi(i):
+    """Satır numarasından dönem adı: '2025-07'."""
+    return str(kohortlar["AY"].iloc[i])
+
+
+def kutu(fig, yer, zemin):
+    """Zemini boyalı, çerçevesiz yazı kutusu (0-1 koordinatlı)."""
+    ax = fig.add_axes(yer)
+    ax.set(facecolor=zemin, xticks=[], yticks=[], xlim=(0, 1), ylim=(0, 1))
+    ax.spines[:].set_visible(False)
+    return ax
+
+
+def kalin(ax, yazi, renk=None, **ek):
+    """Grafiğin sol üstüne kalın başlık yazar."""
+    ax.set_title(yazi, loc="left", fontweight="bold", color=renk or RENK["GERCEK"], **{"fontsize": 13.5, **ek})
+
+
+def ay_ekseni(ax, yer, satirlar, **bicim):
+    """Yatay eksene dönem adlarını yazar."""
+    ax.set_xticks(yer)
+    ax.set_xticklabels([ay_adi(i) for i in satirlar], **bicim)
+
+
+def hata_yaz(p, satirlar):
+    """WMAPE, yüzde olarak yazılmış: '%10,8'."""
+    return f"%{tr(wmape(Y[satirlar], p[satirlar]))}"
+
+
+def temel_kod(g):
+    """3 aylık ortalamanın asıl metriği: 'PD3' → 'PD'; öteki girdiler aynı kalır."""
+    return g[:-1] if g in TUM_METRIKLER and g not in METRIK_KOLON else g
+
+
+# Başvuru metrikleri: kod → (adı, formül kutusundaki açıklaması, slayt 4'teki çarpanı ve yazılışı, formüldeki yazılışı)
+METRIK_BILGI = {
+    "KKB": ("KKB skoru", "başvuru anındaki KKB skoru", 1, binlik, binlik),
+    "MM": ("MM skoru", "başvuru anındaki MM skoru (%2 = 0,02)", 100, lambda v: f"%{tr(v)}", lambda v: tr(v, 4)),
+    "PD": ("kalibre PD", "başvuru anındaki kalibre temerrüt olasılığı (%2 = 0,02)", 100,
+           lambda v: f"%{tr(v, 2)}", lambda v: tr(v, 4)),
+    "LIMIT": ("ortalama limit", "onaylanan ortalama limit (dolar)", 1, lambda v: rf"\${binlik(v)}", binlik),
+}
+# Modele giren girdi → (lejanttaki yazısı, rengi)
+GIREN = {}
+for g in dict.fromkeys(temel_kod(g) for m in MODELLER.values() for g in m.girdi):
+    kullanan = [ad for ad, m in MODELLER.items() if g in map(temel_kod, m.girdi)]
+    GIREN[g] = (" ve ".join([str(MODEL_AY[ad]) for ad in kullanan[:-1]] + [kullanan[-1]]) + " modelde", RENK[kullanan[0]])
+GIRMEYEN = ("Modele girmeyen", MOR)
